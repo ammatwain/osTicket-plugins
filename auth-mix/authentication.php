@@ -76,6 +76,21 @@ class AuthMixLDAP {
         return $username ? self::normalizeUsername($username) : null;
     }
 
+    static function getPassthruCandidates() {
+        $username = null;
+        if (!empty($_SERVER['REMOTE_USER']))
+            $username = $_SERVER['REMOTE_USER'];
+        elseif (!empty($_SERVER['REDIRECT_REMOTE_USER']))
+            $username = $_SERVER['REDIRECT_REMOTE_USER'];
+
+        if (!$username)
+            return array();
+
+        $raw = trim(strtolower((string) $username));
+        $candidates = array_filter(array($raw, self::normalizeUsername($raw)));
+        return array_values(array_unique($candidates));
+    }
+
     static function autodiscover($domain, $dns=array()) {
         require_once(PEAR_DIR.'Net/DNS2.php');
         $q = new Net_DNS2_Resolver();
@@ -316,6 +331,34 @@ class AuthMixLDAP {
         return $this->lookupAndSync($info, self::normalizeUsername($username));
     }
 
+    function authenticatePassthru($username) {
+        if (!$username)
+            return null;
+
+        $normalized = self::normalizeUsername($username);
+        if (!$normalized)
+            return null;
+
+        $c = $this->getConnection(true);
+        if (!$c)
+            return null;
+
+        $schema_type = $this->getSchema($c);
+        $schema = static::$schemas[$schema_type]['user'];
+        if ($schema_type == 'msad') {
+            if (strpos($username, '\\') !== false)
+                list($domain, $username) = explode('\\', $username, 2);
+            elseif (strpos($username, '@') !== false)
+                list($username) = explode('@', $username, 2);
+        }
+
+        $info = $this->lookupSelf($c, $schema, $username, null);
+        if (!$info)
+            $info = array('username' => $normalized);
+
+        return $this->lookupAndSync($info, $normalized);
+    }
+
     function lookupAndSync($info, $normalized) {
         switch ($this->type) {
         case 'staff':
@@ -375,17 +418,19 @@ class StaffAuthMixAuthentication extends StaffAuthenticationBackend
     }
 
     function signOn() {
-        $username = AuthMixLDAP::getPassthruUsername();
-        if (!$username)
+        $candidates = AuthMixLDAP::getPassthruCandidates();
+        if (!$candidates)
             return null;
 
-        if (($user = StaffSession::lookup($username)) && $user->getId()) {
-            if (!$user instanceof StaffSession)
-                $user = new StaffSession($user->getId());
-            return $user;
+        foreach ($candidates as $username) {
+            if (($user = StaffSession::lookup($username)) && $user->getId()) {
+                if (!$user instanceof StaffSession)
+                    $user = new StaffSession($user->getId());
+                return $user;
+            }
         }
 
-        AuthMixLDAP::setUsernameHint('staff', $username);
+        AuthMixLDAP::setUsernameHint('staff', $candidates[0]);
         return null;
     }
 
@@ -418,17 +463,27 @@ class ClientAuthMixAuthentication extends UserAuthenticationBackend {
     }
 
     function signOn() {
-        $username = AuthMixLDAP::getPassthruUsername();
-        if (!$username)
+        $candidates = AuthMixLDAP::getPassthruCandidates();
+        if (!$candidates)
             return null;
 
-        if ($acct = ClientAccount::lookupByUsername($username)) {
-            if (($client = new ClientSession(new EndUser($acct->getUser())))
-                    && $client->getId())
-                return $client;
+        foreach ($candidates as $username) {
+            if ($acct = ClientAccount::lookupByUsername($username)) {
+                if (($client = new ClientSession(new EndUser($acct->getUser())))
+                        && $client->getId())
+                    return $client;
+            }
         }
 
-        AuthMixLDAP::setUsernameHint('client', $username);
+        foreach ($candidates as $username) {
+            $object = $this->_ldap->authenticatePassthru($username);
+            if ($object instanceof ClientCreateRequest)
+                $object->setBackend($this);
+            if ($object)
+                return $object;
+        }
+
+        AuthMixLDAP::setUsernameHint('client', $candidates[0]);
         return null;
     }
 
